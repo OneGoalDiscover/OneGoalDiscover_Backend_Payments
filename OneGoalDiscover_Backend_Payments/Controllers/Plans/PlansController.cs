@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using OneGoalDiscover_Backend_Payments.Services.Plans;
@@ -54,6 +55,15 @@ public class PlansController(IPlansService plansService) : ControllerBase
     {
         dto.IdPlan = id;
         await plansService.SavePlanAsync(JwtInfo.cfg, dto);
+        return NoContent();
+    }
+
+    // Solo con sesión normal: el token de renovación no puede eliminar planes
+    [HttpDelete("{id:int}")]
+    [Authorize(AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme)]
+    public async Task<IActionResult> DeletePlan(int id)
+    {
+        await plansService.DeletePlanAsync(JwtInfo.cfg, id);
         return NoContent();
     }
 

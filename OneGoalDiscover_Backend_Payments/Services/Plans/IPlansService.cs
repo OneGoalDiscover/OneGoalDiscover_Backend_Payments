@@ -11,6 +11,8 @@ public interface IPlansService
     Task<List<PlanAdminDTO>> GetAllPlansAdminAsync(string cfg, CancellationToken ct = default);
     Task<PlanAdminDTO?> GetPlanAsync(string cfg, int idPlan, CancellationToken ct = default);
     Task<int> SavePlanAsync(string cfg, PlanSaveDTO dto, CancellationToken ct = default);
+    // Elimina el plan y sus promociones; falla si ya tiene pagos
+    Task DeletePlanAsync(string cfg, int idPlan, CancellationToken ct = default);
 
     // Admin — tarifas globales
     Task<List<TarifaBulkDTO>> GetTarifasAsync(string cfg, CancellationToken ct = default);

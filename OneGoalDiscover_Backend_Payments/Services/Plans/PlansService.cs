@@ -152,6 +152,22 @@ public class PlansService(IDatabaseConnectionUtility db, IConfiguration configur
             commandType: CommandType.StoredProcedure);
     }
 
+    public async Task DeletePlanAsync(string cfg, int idPlan, CancellationToken ct = default)
+    {
+        await using var conn = await GetConsolidatedConnAsync(cfg);
+        try
+        {
+            await conn.ExecuteAsync(
+                "dsv.pDSV_LIC_PlanEliminar",
+                new { id_plan = idPlan },
+                commandType: CommandType.StoredProcedure);
+        }
+        catch (SqlException ex) when (ex.Number == 50004)   // regla de negocio: el plan tiene pagos
+        {
+            throw new PaymentValidationException(ex.Message);
+        }
+    }
+
     // ── Admin — Promociones ──────────────────────────────────────────────────────
 
     public async Task<int> SavePromocionAsync(string cfg, PromocionSaveDTO dto, CancellationToken ct = default)

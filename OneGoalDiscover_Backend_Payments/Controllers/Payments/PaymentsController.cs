@@ -24,8 +24,19 @@ public class PaymentsController(IOpenPayPaymentService paymentService) : Control
         var token    = Request.Headers["Authorization"].ToString().Replace("Bearer ", "");
         JwtInformationTokenDTO jwtInfo = JwtToken.jwtInformation(token);
 
-        var result = await paymentService.CreateChargeAsync(jwtInfo.cfg, jwtInfo.idCompany, request, ct);
+        var result = await paymentService.CreateChargeAsync(jwtInfo.cfg, jwtInfo.idCompany, jwtInfo.idBranch, request, ct);
         return Ok(result);
+    }
+
+    // Empresa y sucursal de la sesión (o del token de renovación): qué se renueva y si se puede
+    [HttpGet("renovacion-contexto")]
+    [EnableRateLimiting("status")]
+    public async Task<IActionResult> GetRenewalContext(CancellationToken ct)
+    {
+        var token    = Request.Headers["Authorization"].ToString().Replace("Bearer ", "");
+        JwtInformationTokenDTO jwtInfo = JwtToken.jwtInformation(token);
+
+        return Ok(await paymentService.GetRenewalContextAsync(jwtInfo.cfg, jwtInfo.idCompany, jwtInfo.idBranch, ct));
     }
 
     // Devuelve MerchantId y PublicKey de OpenPay para que el frontend inicialice openpay.js.

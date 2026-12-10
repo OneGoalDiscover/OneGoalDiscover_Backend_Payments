@@ -1,9 +1,12 @@
+using OneGoalDiscover_Models.DTOs.Licensing;
+
 namespace OneGoalDiscover_Backend_Payments.Services.Infrastructure;
 
 public interface ILicensingClient
 {
     /// <summary>
-    /// Extiende la licencia de una instalación en Backend_Licensing tras un pago confirmado.
+    /// Renueva el contrato de una sucursal en Backend_Licensing tras un pago confirmado. Reemplaza el contrato completo,
+    /// y repetir la misma solicitud no cambia nada.
     /// </summary>
-    Task ExtendLicenseAsync(string installationId, int durationMonths, int empAdm, int empTotal, string paymentOrderId, CancellationToken ct = default);
+    Task<ExternalBranchCreateResultDTO> SaveBranchAsync(ExternalBranchCreateRequestDTO request, CancellationToken ct = default);
 }

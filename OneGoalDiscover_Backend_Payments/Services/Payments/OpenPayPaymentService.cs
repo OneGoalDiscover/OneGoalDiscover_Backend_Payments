@@ -2,9 +2,12 @@ using Dapper;
 using Microsoft.Data.SqlClient;
 using OneGoalDiscover_Backend_Payments.Exceptions;
 using OneGoalDiscover_Backend_Payments.Services.Infrastructure;
+using OneGoalDiscover_Backend_Payments.Services.Licensing;
 using OneGoalDiscover_Backend_Payments.Services.Plans;
 using OneGoalDiscover_Helpers.System;
+using OneGoalDiscover_Models.DTOs.Licensing;
 using OneGoalDiscover_Models.DTOs.Payments;
+using OneGoalDiscover_Models.Validations;
 using OneGoalDiscover_Utilities.System.Database.Interfaces;
 using System.Data;
 using System.Globalization;
@@ -21,6 +24,7 @@ public class OpenPayPaymentService(
     IPlansService plansService,
     IConfiguration configuration,
     ILicensingClient licensingClient,
+    IBranchRenewalService renewalService,
     IHubsClient hubsClient,
     ILogger<OpenPayPaymentService> logger) : IOpenPayPaymentService
 {
@@ -46,7 +50,7 @@ public class OpenPayPaymentService(
     }
 
     // Conexión via JWT (cfg + idCompany) — endpoints normales
-    public async Task<CreateChargeResponseDTO> CreateChargeAsync(string cfg, short idCompany, CreateChargeRequestDTO request, CancellationToken ct = default)
+    public async Task<CreateChargeResponseDTO> CreateChargeAsync(string cfg, short idCompany, int idBranch, CreateChargeRequestDTO request, CancellationToken ct = default)
     {
         ValidateRequest(request);
 
@@ -91,6 +95,13 @@ public class OpenPayPaymentService(
             ? ResolveThreeDSecureReturnUrl(request.RedirectUrl, required: Use3DSecure)
             : null;
 
+        // Todo lo que impediría renovar la sucursal se rechaza ANTES de registrar el pago o cobrar
+        BranchRenewalContext renewal = await renewalService.GetContextAsync(idCompany, idBranch);
+        if (!renewal.Info.CanRenew)
+            throw new PaymentValidationException(renewal.Info.Reason);
+        renewalService.EnsureUsersFit(renewal, request.EmpAdm, request.EmpTotal);
+        request.DatosFiscales.Rfc = ResolveRfc(renewal.Info.Rfc, request.DatosFiscales.Rfc);
+
         // tDSV_SIS_Licencia, tDSV_LIC_Pagos y pDSV_LIC_PagoGuardar viven en la DB consolidada (MCP).
         await using var conn = new SqlConnection(db.getConnectionStringBuilder(useConsolidationDatabase: true).ConnectionString);
 
@@ -118,6 +129,8 @@ public class OpenPayPaymentService(
         spParams.Add("@openpay_order_id",    dbType: DbType.String, size: 100, direction: ParameterDirection.Output);
         spParams.Add("@idempotency_key",     request.IdempotencyKey, dbType: DbType.String, size: 64);
         spParams.Add("@ya_existia",          dbType: DbType.Boolean, direction: ParameterDirection.Output);
+        spParams.Add("@id_cmp",              (int)idCompany);
+        spParams.Add("@id_suc",              (int)idBranch);
 
         await conn.ExecuteAsync("dsv.pDSV_LIC_PagoGuardar", spParams, commandType: CommandType.StoredProcedure);
 
@@ -418,6 +431,24 @@ public class OpenPayPaymentService(
                && address.Address == value;   // descarta formas como "Nombre <correo@x.com>"
     }
 
+    public async Task<RenovacionContextoDTO> GetRenewalContextAsync(string cfg, short idCompany, int idBranch, CancellationToken ct = default)
+    {
+        await _dbHelper.configureConnections(configuration["CFGsPath"]!, cfg, idCompany);
+        return (await renewalService.GetContextAsync(idCompany, idBranch)).Info;
+    }
+
+    // El RFC registrado de la empresa manda; solo se usa el capturado cuando no hay uno válido (Licensing lo exige)
+    private static string ResolveRfc(string registered, string? captured)
+    {
+        if (registered.Length > 0)
+            return registered;
+
+        if (!RfcFormat.IsValid(captured))
+            throw new PaymentValidationException("Captura un RFC válido de la empresa.");
+
+        return RfcFormat.Normalize(captured);
+    }
+
     // Conexión via dbName — para webhook (no hay JWT ni idCompany).
     // Retorna true si el registro fue actualizado; false si ya estaba 'completado' (guard idempotente).
     public async Task<bool> UpdateStatusAsync(string cfg, string dbName, string orderId, string estatus, string? chargeId = null, string? referencia = null, DateTime? fechaVencimiento = null, bool restore = false, CancellationToken ct = default)
@@ -441,22 +472,6 @@ public class OpenPayPaymentService(
         await conn.ExecuteAsync("dsv.pDSV_LIC_PagoActualizarEstatus", p, commandType: CommandType.StoredProcedure);
 
         return p.Get<int>("@rows_affected") > 0;
-    }
-
-    public async Task<(string InstalacionId, int EmpAdm, int EmpTotal, int DuracionMeses, int MesesGratis, string NombreBd)?> FindForExtendAsync(string cfg, string dbName, string orderId, CancellationToken ct = default)
-    {
-        var row = await GetPaymentRowAsync(cfg, dbName, orderId);
-        if (row is null) return null;
-
-        string instalacionId = row.instalacion_id;
-        if (string.IsNullOrEmpty(instalacionId))
-        {
-            await using var conn = await CreateConnectionAsync(cfg, dbName);
-            instalacionId = await conn.ExecuteScalarAsync<string>(
-                "SELECT CONVERT(VARCHAR(100), id_instalacion) FROM dsv.tDSV_SIS_Licencia") ?? string.Empty;
-        }
-
-        return (instalacionId, row.emp_adm, row.emp_total, row.duracion_meses, row.meses_gratis, row.nombre_bd);
     }
 
     // No se confía en el payload del webhook: la orden, el monto y el estatus se confirman consultando el cargo
@@ -701,31 +716,43 @@ public class OpenPayPaymentService(
 
     private async Task<bool> ApplyClaimedLicenseAsync(string cfg, string dbName, string orderId, CancellationToken ct)
     {
-        var info = await FindForExtendAsync(cfg, dbName, orderId, ct);
-        if (info is null)
-        {
-            logger.LogError("ExtendLicense: pago no encontrado en BD para orderId={OrderId}.", orderId);
-            await RegisterLicenseResultAsync(cfg, dbName, orderId, false, "Pago no encontrado en BD.", ct);
-            return false;
-        }
-
-        int duracionTotal = info.Value.DuracionMeses;
+        string instalacionId;
+        PagoExtendRow? row = await GetPaymentRowAsync(cfg, dbName, orderId);
+        ExternalBranchCreateResultDTO result;
         try
         {
-            await licensingClient.ExtendLicenseAsync(
-                info.Value.InstalacionId, duracionTotal,
-                info.Value.EmpAdm, info.Value.EmpTotal, orderId, ct);
+            if (row is null)
+                throw new PaymentException("Pago no encontrado en BD.");
+            if (row.id_suc <= 0)
+                throw new PaymentException("El pago no tiene sucursal (se registró antes de la renovación por sucursal).");
+
+            instalacionId = row.instalacion_id;
+            if (!Guid.TryParse(instalacionId, out Guid installation))
+                throw new PaymentException("El pago no tiene una instalación válida.");
+
+            BranchRenewalContext renewal = await renewalService.GetContextAsync(row.id_cmp, row.id_suc);
+            if (!renewal.Info.CanRenew)
+                throw new PaymentException(renewal.Info.Reason);
+
+            // El vencimiento se calcula una sola vez por pago: reintentar envía lo mismo y no suma meses otra vez
+            var (vence, empAdm, empTotal) = await ReserveExpirationAsync(cfg, dbName, orderId, renewal.Info.ExpiresAt!.Value);
+
+            var branchRequest = renewalService.BuildRequest(
+                renewal, installation, vence, empAdm, empTotal, row.grace_days,
+                ResolveRfc(renewal.Info.Rfc, ReadCapturedRfc(row.datos_fiscales_json)));
+
+            result = await licensingClient.SaveBranchAsync(branchRequest, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogError(ex, "Error al extender licencia orderId={OrderId}; quedará pendiente de reintento.", orderId);
+            logger.LogError(ex, "Error al renovar la licencia orderId={OrderId}; quedará pendiente de reintento.", orderId);
             await RegisterLicenseResultAsync(cfg, dbName, orderId, false, ex.Message, ct);
             return false;
         }
 
         logger.LogInformation(
-            "Licencia extendida: instalacion={Id} meses={Meses} bd={Db} orderId={OrderId}",
-            info.Value.InstalacionId, duracionTotal, info.Value.NombreBd, orderId);
+            "Sucursal renovada: instalacion={Id} empresa={Company} sucursal={Branch} vence={Expires} orderId={OrderId}",
+            instalacionId, row.id_cmp, row.id_suc, result.ExpiresAt, orderId);
 
         try
         {
@@ -740,6 +767,31 @@ public class OpenPayPaymentService(
 
         await hubsClient.BroadcastLicenseUpdatedAsync(cfg, ct);
         return true;
+    }
+
+    private async Task<(DateTime Vence, int EmpAdm, int EmpTotal)> ReserveExpirationAsync(
+        string cfg, string dbName, string orderId, DateTime licenseExpiresAt)
+    {
+        await using var conn = await CreateConnectionAsync(cfg, dbName);
+
+        var p = new DynamicParameters();
+        p.Add("@openpay_order_id", orderId);
+        p.Add("@ahora",            DateTime.UtcNow,  dbType: DbType.DateTime2);
+        p.Add("@vence_licencia",   licenseExpiresAt, dbType: DbType.DateTime2);
+        p.Add("@vence_envio",      dbType: DbType.DateTime2, direction: ParameterDirection.Output);
+        p.Add("@emp_adm_envio",    dbType: DbType.Int16,     direction: ParameterDirection.Output);
+        p.Add("@emp_total_envio",  dbType: DbType.Int16,     direction: ParameterDirection.Output);
+
+        await conn.ExecuteAsync("dsv.pDSV_LIC_PagoReservarVigencia", p, commandType: CommandType.StoredProcedure);
+
+        return (p.Get<DateTime>("@vence_envio"), p.Get<short>("@emp_adm_envio"), p.Get<short>("@emp_total_envio"));
+    }
+
+    private static string? ReadCapturedRfc(string? datosFiscalesJson)
+    {
+        if (string.IsNullOrWhiteSpace(datosFiscalesJson)) return null;
+        try { return JsonSerializer.Deserialize<DatosFiscalesDTO>(datosFiscalesJson)?.Rfc; }
+        catch (JsonException) { return null; }
     }
 
     private async Task<bool> TryClaimLicenseAsync(string cfg, string dbName, string orderId, CancellationToken ct)
@@ -845,6 +897,10 @@ public class OpenPayPaymentService(
         public decimal monto         { get; set; }
         public int    duracion_meses { get; set; }
         public int    meses_gratis   { get; set; }
+        public int    id_cmp         { get; set; }
+        public int    id_suc         { get; set; }
+        public int    grace_days     { get; set; }
+        public string? datos_fiscales_json { get; set; }
         public string nombre_bd      { get; set; } = string.Empty;
     }
 }
