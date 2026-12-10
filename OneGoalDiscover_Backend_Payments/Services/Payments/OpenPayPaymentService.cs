@@ -66,9 +66,14 @@ public class OpenPayPaymentService(
                     ? plan.Promocion
                     : null;
 
+        // Los meses gratis van incluidos en la duración del plan: no se cobran ni se suman a la vigencia
+        int mesesGratis = promo?.MesesGratis ?? 0;
+        if (mesesGratis >= plan.DuracionMeses)
+            throw new PaymentException("La promoción no es válida para la duración del plan. Contacte a soporte.");
+
         decimal subtotal = (tarifa.PrecioAdmMes * request.EmpAdm
                           + tarifa.PrecioEmpMes * (request.EmpTotal - request.EmpAdm))
-                          * plan.DuracionMeses;
+                          * (plan.DuracionMeses - mesesGratis);
 
         if (promo is not null && promo.PctDescuento > 0)
             subtotal = subtotal * (1 - promo.PctDescuento / 100m);
@@ -704,7 +709,7 @@ public class OpenPayPaymentService(
             return false;
         }
 
-        int duracionTotal = info.Value.DuracionMeses + info.Value.MesesGratis;
+        int duracionTotal = info.Value.DuracionMeses;
         try
         {
             await licensingClient.ExtendLicenseAsync(
