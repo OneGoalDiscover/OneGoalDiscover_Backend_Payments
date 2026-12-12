@@ -25,8 +25,21 @@ public class PlansController(IPlansService plansService) : ControllerBase
         return Ok(plans);
     }
 
-    // ── Admin — Planes ───────────────────────────────────────────────────────────
+    // Sin sesión (registro de prueba): la configuración llega como parámetro, no en el token.
+    // Solo devuelve el catálogo de planes, que es público.
+    [HttpGet("public")]
+    [AllowAnonymous]
+    public async Task<IActionResult> GetPublicPlans([FromQuery] string cfg)
+    {
+        // cfg es el nombre de la carpeta de configuración: se rechaza cualquier valor que no sea un nombre simple
+        if (string.IsNullOrWhiteSpace(cfg) || cfg.Contains("..") || cfg.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            return BadRequest(new { message = "Configuración inválida." });
 
+        var plans = await plansService.GetActivePlansAsync(cfg.Trim(), 0);
+        return Ok(plans);
+    }
+
+    // ── Admin — Planes ───────────────────────────────────────────────────────────
     [HttpGet("admin")]
     public async Task<IActionResult> GetAllPlansAdmin()
     {
